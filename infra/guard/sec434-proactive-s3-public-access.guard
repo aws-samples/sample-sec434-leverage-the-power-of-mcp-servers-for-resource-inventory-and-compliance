@@ -1,0 +1,40 @@
+# sec434-proactive-s3-public-access — Custom Policy (CloudFormation Guard) Config rule for the
+# proactive Build 5 beat: the SAME "block all public access" intent as the reactive managed rule
+# sec434-s3-bucket-level-public-access-prohibited (pack rule S3-001), but expressed as a Guard
+# rule that runs in PROACTIVE evaluation mode so it can judge a PROPOSED S3 bucket BEFORE it is
+# deployed.
+#
+# Why S3 and not a security group: AWS Config proactive evaluation only supports a fixed set of
+# resource types, and AWS::EC2::SecurityGroup is NOT one of them (StartResourceEvaluation rejects
+# it with InvalidParameterValueException). S3::Bucket IS supported, and it keeps the reactive<->
+# proactive symmetry — the same "no public exposure" rule, now caught at the door.
+#
+# A proposed bucket is NON_COMPLIANT unless it declares a PublicAccessBlockConfiguration with all
+# four Block Public Access settings turned on. Absence of the block (the common mistake) fails.
+#
+# This file is the source of truth; infra/proactive-rules.yaml embeds it as the rule's PolicyText.
+
+# Field addressing: Custom Policy rules receive a Config evaluation envelope with top-level
+# `configuration`, `resourceType`, `resourceId`, `supplementaryConfiguration` (per the AWS Config
+# Custom Policy rule docs). The exact PROACTIVE CFN-schema shape is being confirmed via debug log
+# delivery (EnableDebugLogDelivery) before this rule is finalized — earlier live attempts showed
+# `properties.*` and bare-root both fail, and `configuration` resolved but reported "not an
+# array/object map", so the proposed properties' true location is being verified from the logged
+# input. Gate on resourceType so the rule only judges S3 buckets.
+# Field addressing: AWS Config normalizes the proposed resource (proactive) and recorded resource
+# (detective) into the SAME Configuration-Item JSON, where the resource fields live under
+# `configuration` with CAMELCASE (first-letter-lowercase) keys — NOT the CloudFormation PascalCase
+# property names. Confirmed from this rule's EnableDebugLogDelivery output: a proposed bucket is
+# delivered as `configuration.publicAccessBlockConfiguration.{blockPublicAcls, ignorePublicAcls,
+# blockPublicPolicy, restrictPublicBuckets}`. (An earlier `configuration.PublicAccessBlockConfiguration`
+# attempt failed the Exists check purely on casing.) Gate on resourceType so the rule only judges
+# S3 buckets. A proposed bucket is NON_COMPLIANT unless all four Block Public Access flags are true.
+rule s3_block_public_access when resourceType == "AWS::S3::Bucket" {
+    configuration.publicAccessBlockConfiguration exists
+    configuration.publicAccessBlockConfiguration {
+        blockPublicAcls == true
+        blockPublicPolicy == true
+        ignorePublicAcls == true
+        restrictPublicBuckets == true
+    }
+}

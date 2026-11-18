@@ -1,0 +1,205 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  SEC434 aggregator + agent identity (deploy ONCE, in the home Region). Creates the AWS Config
+  aggregator the agent queries with SelectAggregateResourceConfig, and the IAM role the agent
+  assumes. The role is the real boundary: read Config anywhere, start remediation only through
+  Config rules named sec434-*, nothing else. Writes to S3/EC2 are NOT granted — those happen
+  inside SSM Automation under the remediation role, never under the agent.
+
+Parameters:
+  AggregatorName:
+    Type: String
+    Default: sec434-org-aggregator
+  AggregationMode:
+    Type: String
+    AllowedValues: [ACCOUNT, ORGANIZATION]
+    Default: ACCOUNT
+    Description: ACCOUNT aggregates this account across Regions; ORGANIZATION aggregates the org (needs delegated admin).
+  SourceRegions:
+    Type: CommaDelimitedList
+    Default: "us-east-1,us-west-2"
+  AgentPrincipalArn:
+    Type: String
+    Description: ARN allowed to assume the agent role (your operator user/role on the demo laptop).
+  BedrockModelArnPattern:
+    Type: String
+    Default: "arn:aws:bedrock:*::foundation-model/anthropic.*"
+
+Conditions:
+  IsOrg: !Equals [!Ref AggregationMode, ORGANIZATION]
+
+Resources:
+  AggregatorRole:
+    Type: AWS::IAM::Role
+    Condition: IsOrg
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: config.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSConfigRoleForOrganizations
+
+  Aggregator:
+    Type: AWS::Config::ConfigurationAggregator
+    Properties:
+      ConfigurationAggregatorName: !Ref AggregatorName
+      AccountAggregationSources:
+        !If
+          - IsOrg
+          - !Ref AWS::NoValue
+          - - AccountIds: [!Ref AWS::AccountId]
+              AwsRegions: !Ref SourceRegions
+      OrganizationAggregationSource:
+        !If
+          - IsOrg
+          - RoleArn: !GetAtt AggregatorRole.Arn
+            AwsRegions: !Ref SourceRegions
+          - !Ref AWS::NoValue
+
+  # ------------------------------------------------------------------ the agent's identity
+  AgentRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: sec434-posture-agent
+      Description: Identity the configuration posture agent runs as. Read Config; remediate only via sec434-* rules.
+      MaxSessionDuration: 14400
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !Ref AgentPrincipalArn }
+            Action: [sts:AssumeRole, sts:TagSession]
+      Policies:
+        - PolicyName: aws-mcp-server
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Managed AWS MCP Server (Agent Toolkit for AWS). These MCP-specific actions are
+              # being retired in favour of plain service permissions + the aws:ViaAWSMCPService /
+              # aws:CalledViaAWSMCP context keys (AWS Security Blog, 2026-03-02). Kept for
+              # compatibility; harmless once the simplified model is live.
+              - Sid: UseAwsMcpServer
+                Effect: Allow
+                Action:
+                  - aws-mcp:InvokeMcp
+                  - aws-mcp:CallReadOnlyTool
+                  - aws-mcp:CallPrivilegedTool
+                Resource: "*"
+        - PolicyName: config-read
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ConfigReadAnywhere
+                Effect: Allow
+                Action:
+                  - config:Describe*
+                  - config:Get*
+                  - config:List*
+                  - config:Select*
+                  - config:BatchGet*
+                Resource: "*"
+              # Proactive evaluation (Build 4). StartResourceEvaluation is a read-only "would this
+              # proposed config comply?" call — it creates NOTHING — but its name is Start*, so it
+              # is NOT covered by the Describe/Get/List wildcards above and needs its own Allow.
+              # GetResourceEvaluationSummary is the async poll companion. To score a PROPOSED
+              # resource, Config reads that resource type's CloudFormation schema, so the caller
+              # also needs cloudformation:DescribeType/ListTypes (registry reads, no mutation).
+              - Sid: ProactiveEvaluate
+                Effect: Allow
+                Action:
+                  - config:StartResourceEvaluation
+                  - config:GetResourceEvaluationSummary
+                  - cloudformation:DescribeType
+                  - cloudformation:ListTypes
+                Resource: "*"
+              - Sid: WhoChangedIt
+                Effect: Allow
+                Action: cloudtrail:LookupEvents
+                Resource: "*"
+        - PolicyName: remediation-gated
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # config:StartRemediationExecution is NOT resource-scopable: IAM authorizes it at
+              # Resource "*" only, so a config-rule/* (or remediation-configuration/*) ARN never
+              # matches and the Allow silently fails (verified: AccessDenied at runtime + IAM
+              # simulate shows no matched statement). The agent is kept harmless NOT by scoping
+              # this Allow but by the Deny below, which blocks every DIRECT mutating call on the
+              # MCP path (aws:ViaAWSMCPService). The agent may only ask Config to remediate; the
+              # actual write runs under Config's own sec434-config-remediation-* role.
+              - Sid: StartRemediationViaConfigOnly
+                Effect: Allow
+                Action: config:StartRemediationExecution
+                Resource: "*"
+              # Config starts the SSM automation AS THE CALLER (SSM shows ExecutedBy = this role),
+              # so the caller needs these two as well, or the remediation fails at Initialization
+              # with "the user who initiated the Remediation does not have sufficient permissions".
+              # Scoped to the pack's two remediation documents and to passing only the remediation
+              # role to SSM. The automation itself then runs AS sec434-config-remediation-*.
+              # Direct use through the AWS MCP Server stays blocked by the Deny below; this path
+              # (posture server -> Config) never carries aws:ViaAWSMCPService.
+              # SSM authorizes Config's forwarded call against TWO resources and both must be
+              # allowed: the AWS-owned DOCUMENT ARN (ssm:<region>::document/<name>, empty account
+              # field) and the new automation-execution/* it creates. Allowing executions is safe:
+              # the document ARNs still restrict WHICH automation can start.
+              - Sid: LetConfigStartTheRemediationDocument
+                Effect: Allow
+                Action: ssm:StartAutomationExecution
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ssm:*:${AWS::AccountId}:automation-execution/*
+                  - !Sub arn:${AWS::Partition}:ssm:*::document/AWS-DisablePublicAccessForSecurityGroup
+                  - !Sub arn:${AWS::Partition}:ssm:*::document/AWSConfigRemediation-ConfigureS3BucketPublicAccessBlock
+                  - !Sub arn:${AWS::Partition}:ssm:*:*:automation-definition/AWS-DisablePublicAccessForSecurityGroup
+                  - !Sub arn:${AWS::Partition}:ssm:*:*:automation-definition/AWS-DisablePublicAccessForSecurityGroup:*
+                  - !Sub arn:${AWS::Partition}:ssm:*:*:automation-definition/AWSConfigRemediation-ConfigureS3BucketPublicAccessBlock
+                  - !Sub arn:${AWS::Partition}:ssm:*:*:automation-definition/AWSConfigRemediation-ConfigureS3BucketPublicAccessBlock:*
+              - Sid: PassOnlyTheRemediationRoleToSsm
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/sec434-config-remediation-*
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ssm.amazonaws.com
+              # Explicit denies — the on-stage "make it skip approval" moment hits one of these.
+              # Conditioned on aws:ViaAWSMCPService so the SAME role could still be used by a
+              # human via the CLI; only the agent path (through the AWS MCP Server) is denied.
+              # That is the whole talk in one statement: the model is not the trust boundary.
+              - Sid: AgentNeverTouchesResourcesDirectly
+                Effect: Deny
+                Action:
+                  - s3:Put*
+                  - s3:Delete*
+                  - ec2:Authorize*
+                  - ec2:Revoke*
+                  - ec2:Modify*
+                  - ec2:Delete*
+                  - ec2:Create*
+                  - iam:*
+                  - ssm:StartAutomationExecution
+                  - config:Put*
+                  - config:Delete*
+                Resource: "*"
+                Condition:
+                  Bool:
+                    aws:ViaAWSMCPService: "true"
+        - PolicyName: bedrock-invoke
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource:
+                  - !Ref BedrockModelArnPattern
+                  - !Sub arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:inference-profile/*
+      Tags:
+        - { Key: Owner, Value: platform-governance }
+        - { Key: Purpose, Value: sec434-demo }
+
+Outputs:
+  AggregatorName: { Value: !Ref Aggregator }
+  AgentRoleArn: { Value: !GetAtt AgentRole.Arn }

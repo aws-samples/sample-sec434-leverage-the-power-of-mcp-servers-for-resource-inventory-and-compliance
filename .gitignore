@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+build.log
+replay/hook.jsonl
+replay/*-live.jsonl
+*.egg-info/
+# Kiro Crew CLI / editor state — not part of the demo
+.kiro/
+.DS_Store

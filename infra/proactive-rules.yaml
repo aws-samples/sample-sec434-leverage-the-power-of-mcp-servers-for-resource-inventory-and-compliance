@@ -1,0 +1,50 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  SEC434 proactive (pre-deployment) Config rule for Build 4. A Custom Policy (CloudFormation Guard)
+  rule in PROACTIVE evaluation mode that restates the reactive "block all public access" check
+  (pack rule S3-001) against the AWS::S3::Bucket schema. In --mode proactive the agent calls
+  StartResourceEvaluation(EvaluationMode=PROACTIVE) with a PROPOSED bucket; this rule returns the
+  verdict so a public bucket is caught BEFORE it is created. S3 (not a security group) because AWS
+  Config proactive evaluation does not support AWS::EC2::SecurityGroup. Standalone stack: proactive
+  rules need only the recorder. PolicyText is kept in sync with
+  infra/guard/sec434-proactive-s3-public-access.guard.
+
+Resources:
+  ProactiveS3PublicAccessRule:
+    Type: AWS::Config::ConfigRule
+    Properties:
+      ConfigRuleName: sec434-proactive-s3-public-access
+      Description: Proactively rejects a proposed S3 bucket that does not block all public access.
+      # A CUSTOM_POLICY rule with change-notification SourceDetails is change-triggered, which AWS
+      # Config treats as DETECTIVE. Declaring BOTH modes is the valid combination: DETECTIVE
+      # satisfies the change-triggered shape the SourceDetails require, and PROACTIVE is the
+      # additive mode that StartResourceEvaluation(EvaluationMode=PROACTIVE) needs.
+      EvaluationModes:
+        - Mode: DETECTIVE
+        - Mode: PROACTIVE
+      Scope: { ComplianceResourceTypes: [AWS::S3::Bucket] }
+      Source:
+        Owner: CUSTOM_POLICY
+        CustomPolicyDetails:
+          PolicyRuntime: guard-2.x.x
+          EnableDebugLogDelivery: false
+          PolicyText: |
+            rule s3_block_public_access when resourceType == "AWS::S3::Bucket" {
+                configuration.publicAccessBlockConfiguration exists
+                configuration.publicAccessBlockConfiguration {
+                    blockPublicAcls == true
+                    blockPublicPolicy == true
+                    ignorePublicAcls == true
+                    restrictPublicBuckets == true
+                }
+            }
+        # Config requires SourceDetails for a CUSTOM_POLICY rule; only the two change-notification
+        # message types are permitted here.
+        SourceDetails:
+          - EventSource: aws.config
+            MessageType: ConfigurationItemChangeNotification
+          - EventSource: aws.config
+            MessageType: OversizedConfigurationItemChangeNotification
+
+Outputs:
+  ProactiveRuleName: { Value: !Ref ProactiveS3PublicAccessRule }

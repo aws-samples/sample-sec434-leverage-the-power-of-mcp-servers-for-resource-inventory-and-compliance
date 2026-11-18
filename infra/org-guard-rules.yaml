@@ -1,0 +1,58 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  SEC434 standalone stack for the two AWS Organizations Custom Policy (Guard) Config
+  rules (ORG-001 / ORG-002). Deployed separately from sec434-workload because that
+  stack also manages a Config delivery channel, and an account may have only one
+  delivery channel per Region -- the account already has a live recorder
+  (sec434-recorder) and delivery channel (sec434-delivery), so these rules only need
+  the recorder to exist (it does) and must NOT re-declare a channel. Home Region only
+  (Organizations types are recorded once, where global resources are recorded).
+  PolicyText is kept in sync with infra/guard/*.guard and posture_mcp/policies/baseline.yaml.
+
+Resources:
+  OrgAccountOwnerTagRule:
+    Type: AWS::Config::ConfigRule
+    Properties:
+      ConfigRuleName: sec434-org-account-owner-tag
+      Scope: { ComplianceResourceTypes: [AWS::Organizations::Account] }
+      Source:
+        Owner: CUSTOM_POLICY
+        CustomPolicyDetails:
+          PolicyRuntime: guard-2.x.x
+          EnableDebugLogDelivery: false
+          PolicyText: |
+            rule account_must_have_owner_tag {
+                configuration.Tags exists
+                configuration.Tags[ Key == "Owner" ] not empty
+                some configuration.Tags[ Key == "Owner" ].Value != ""
+            }
+        SourceDetails:
+          - EventSource: aws.config
+            MessageType: ConfigurationItemChangeNotification
+          - EventSource: aws.config
+            MessageType: OversizedConfigurationItemChangeNotification
+
+  OrgScpAttachedRule:
+    Type: AWS::Config::ConfigRule
+    Properties:
+      ConfigRuleName: sec434-org-scp-attached
+      Scope: { ComplianceResourceTypes: [AWS::Organizations::Policy] }
+      Source:
+        Owner: CUSTOM_POLICY
+        CustomPolicyDetails:
+          PolicyRuntime: guard-2.x.x
+          EnableDebugLogDelivery: false
+          PolicyText: |
+            rule scp_must_be_attached {
+                configuration.Targets exists
+                configuration.Targets not empty
+            }
+        SourceDetails:
+          - EventSource: aws.config
+            MessageType: ConfigurationItemChangeNotification
+          - EventSource: aws.config
+            MessageType: OversizedConfigurationItemChangeNotification
+
+Outputs:
+  OrgAccountOwnerTagRuleName: { Value: !Ref OrgAccountOwnerTagRule }
+  OrgScpAttachedRuleName: { Value: !Ref OrgScpAttachedRule }
