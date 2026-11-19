@@ -16,7 +16,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agent.hooks import _key  # noqa: E402
-
 from tests.conftest import _bucket  # noqa: E402
 
 OUT = Path(__file__).parent / "synthetic.jsonl"

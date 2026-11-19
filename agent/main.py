@@ -1,0 +1,210 @@
+"""posture-agent CLI.
+
+    uv run agent "Which S3 buckets across the org are public, and when did they change?"
+    uv run agent --replay replay/hook.jsonl "Which S3 buckets across the org are public?"
+    uv run agent --chat                       # interactive
+
+Flags are the design decisions:
+    --record/--replay  deterministic reruns of recorded tool results
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+from pathlib import Path
+
+import boto3
+from pydantic import BaseModel
+from rich.console import Console
+from rich.panel import Panel
+from rich.prompt import Confirm, Prompt
+from strands import Agent
+from strands.models import BedrockModel
+
+from agent.hooks import ReplayCache, ToolAllowList
+from agent.mcp_clients import aws_mcp_client
+from posture_mcp import policy
+
+console = Console()
+ROOT = Path(__file__).resolve().parent.parent
+# global.* inference profile resolves in every Bedrock Region (us-east-1 AND eu-west-1),
+# so --region eu-west-1 (needed for Build 2's single-Region Config history) does not break the
+# model call. A us.* profile is US-only and ValidationExceptions in eu-west-1.
+DEFAULT_MODEL = os.environ.get(
+    "POSTURE_MODEL_ID", "global.anthropic.claude-sonnet-4-5-20250929-v1:0"
+)
+
+
+def build_system_prompt(region: str, aggregator: str, pack_path: str | None) -> str:
+    pack = policy.load_pack(pack_path)
+    tmpl = (ROOT / "agent" / "prompts" / "system.md").read_text()
+    return tmpl.format(
+        region=region, aggregator_name=aggregator, policy_summary=policy.summarize_pack(pack)
+    )
+
+
+# --------------------------------------------------------------------------- human approval
+
+
+def _confirm_at_terminal() -> tuple[bool, str]:
+    """Ask the human. No human (stdin closed, piped input ran out, Ctrl-C) is a denial, not a
+    crash: the write must never happen because nobody was there to say no."""
+    try:
+        approve = Confirm.ask("Approve this plan?", default=False)
+        note = "" if approve else Prompt.ask("Reason (optional)", default="")
+    except (EOFError, KeyboardInterrupt):
+        console.print("[red]no terminal to approve on; denied by default[/]")
+        return False, "no interactive terminal; denied by default"
+    return approve, note
+
+
+# --------------------------------------------------------------------------- wiring
+
+
+class RunConfig(BaseModel):
+    region: str
+    aggregator: str
+    profile: str | None = None
+    replay: Path | None = None
+    record: Path | None = None
+    policy_pack: str | None = None
+    model_id: str = DEFAULT_MODEL
+
+
+def make_agent(cfg: RunConfig, callback_handler=None) -> tuple[Agent, list, dict]:
+    session = boto3.Session(profile_name=cfg.profile, region_name=cfg.region)
+    model = BedrockModel(boto_session=session, model_id=cfg.model_id, temperature=0.0)
+
+    aws = aws_mcp_client(cfg.region, profile=cfg.profile)
+
+    allow = ToolAllowList()
+    hooks: list = [allow]
+    replay: ReplayCache | None = None
+    # Replay substitutes only the remote/nondeterministic tool surface: the AWS MCP tools.
+    replay_prefixes = ("aws_",)
+    if cfg.replay:
+        replay = ReplayCache(cfg.replay, mode="replay", only_prefixes=replay_prefixes)
+    elif cfg.record:
+        replay = ReplayCache(cfg.record, mode="record", only_prefixes=replay_prefixes)
+    if replay:
+        hooks.append(replay)
+
+    agent = Agent(
+        model=model,
+        tools=[aws],
+        system_prompt=build_system_prompt(cfg.region, cfg.aggregator, cfg.policy_pack),
+        hooks=hooks,
+        callback_handler=callback_handler,
+    )
+    return (
+        agent,
+        [aws],
+        {"allow": allow, "replay": replay},
+    )
+
+
+def banner(cfg: RunConfig) -> None:
+    write_mode = "[green]read-only[/]"
+    surface = "AWS MCP Server (managed)"
+    rep = (
+        f" | replay={cfg.replay}"
+        if cfg.replay
+        else (f" | record={cfg.record}" if cfg.record else "")
+    )
+    console.print(
+        Panel(
+            f"{write_mode} | {surface} | region={cfg.region} | aggregator={cfg.aggregator}{rep}\n"
+            "re:Invent 2026 SEC434 sample code | github.com/aws-samples",
+            title="SEC434 posture agent",
+        )
+    )
+
+
+def run_once(cfg: RunConfig, question: str) -> int:
+    banner(cfg)
+    agent, _clients, state = make_agent(cfg)
+    t0 = time.time()
+    try:
+        result = agent(question)
+    finally:
+        agent.cleanup()
+    console.rule()
+    console.print(str(result))
+    console.rule()
+    _footer(state, t0)
+    return 0
+
+
+def run_chat(cfg: RunConfig) -> int:
+    banner(cfg)
+    agent, _clients, state = make_agent(cfg)
+    try:
+        console.print(f"tools: {', '.join(sorted(agent.tool_names))}\n")
+        while True:
+            try:
+                q = Prompt.ask("[bold cyan]you[/]")
+            except (EOFError, KeyboardInterrupt):
+                break
+            if q.strip() in {"exit", "quit", ""}:
+                break
+            t0 = time.time()
+            agent(q)
+            console.print()
+            _footer(state, t0)
+    finally:
+        agent.cleanup()
+    return 0
+
+
+def _footer(state: dict, t0: float) -> None:
+    bits = [f"{time.time() - t0:.1f}s"]
+    if state["allow"].denied:
+        bits.append(f"allow-list denied: {state['allow'].denied}")
+    if state["replay"] and state["replay"].mode == "replay":
+        bits.append(f"replay hits={state['replay'].hits} misses={state['replay'].misses}")
+    console.print("[dim]" + " | ".join(bits) + "[/]")
+
+
+def parse(argv: list[str] | None = None) -> tuple[RunConfig, argparse.Namespace]:
+    p = argparse.ArgumentParser(
+        prog="agent", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    p.add_argument("question", nargs="?", help="one question; omit with --chat")
+    p.add_argument("--chat", action="store_true")
+    p.add_argument("--region", default=os.environ.get("AWS_REGION", "us-east-1"))
+    p.add_argument("--profile", default=os.environ.get("AWS_PROFILE"))
+    p.add_argument(
+        "--aggregator", default=os.environ.get("CONFIG_AGGREGATOR", "sec434-org-aggregator")
+    )
+    p.add_argument("--replay", type=Path, help="serve recorded tool results from this JSONL")
+    p.add_argument("--record", type=Path, help="record tool results to this JSONL")
+    p.add_argument("--policy-pack", help="path to a policy YAML (default: baseline)")
+    p.add_argument("--model-id", default=DEFAULT_MODEL)
+    a = p.parse_args(argv)
+    if not a.chat and not a.question:
+        p.error("give a question or --chat")
+    cfg = RunConfig(
+        region=a.region,
+        aggregator=a.aggregator,
+        profile=a.profile,
+        replay=a.replay,
+        record=a.record,
+        policy_pack=a.policy_pack,
+        model_id=a.model_id,
+    )
+    return cfg, a
+
+
+def main(argv: list[str] | None = None) -> int:
+    cfg, a = parse(argv)
+    try:
+        return run_chat(cfg) if a.chat else run_once(cfg, a.question)
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
