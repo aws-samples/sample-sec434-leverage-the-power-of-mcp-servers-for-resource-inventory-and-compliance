@@ -1,0 +1,14 @@
+# sec434-org-scp-attached — Custom Policy (CloudFormation Guard) Config rule for ORG-002.
+#
+# Every AWS::Organizations::Policy (service control policy) recorded by Config must list at least
+# one attachment target. An unattached customer SCP restricts nothing and misleads anyone auditing
+# the org's guardrails. AWS-managed policies such as FullAWSAccess are expected to exist; this rule
+# only asserts that whatever policy is present is actually attached somewhere.
+#
+# Source of truth for the rule; mirrored into infra/workload-baseline.yaml (PolicyText) and
+# posture_mcp/policies/baseline.yaml (inline copy for the stage walkthrough).
+
+rule scp_must_be_attached {
+    configuration.Targets exists
+    configuration.Targets not empty
+}

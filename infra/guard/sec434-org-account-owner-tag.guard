@@ -1,0 +1,16 @@
+# sec434-org-account-owner-tag — Custom Policy (CloudFormation Guard) Config rule for ORG-001.
+#
+# Every AWS::Organizations::Account recorded by Config must carry a non-empty Owner tag. No
+# AWS-managed rule covers the Organizations resource family (recordable since the Sep 2 2026 Config
+# launch), so the logic is ours. This file is the source of truth; infra/workload-baseline.yaml
+# embeds it as the rule's PolicyText and posture_mcp/policies/baseline.yaml carries an inline copy
+# for the stage walkthrough.
+#
+# Config evaluates each configuration item; `configuration` is the recorded Account object and the
+# Config rule input exposes tags under `supplementaryConfiguration.Tags` / `configuration.Tags`.
+
+rule account_must_have_owner_tag {
+    configuration.Tags exists
+    configuration.Tags[ Key == "Owner" ] not empty
+    some configuration.Tags[ Key == "Owner" ].Value != ""
+}

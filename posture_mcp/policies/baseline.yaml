@@ -1,0 +1,159 @@
+# Org policy pack — "what does compliant mean for us", expressed as the AWS Config rules we own.
+#
+# The compliance VERDICT is AWS Config's, not this process's. Each rule names the AWS Config rule
+# that backs it; posture_mcp/config_compliance.py reads that rule's evaluation results and maps
+# them into findings. Two kinds of backing rule, both owned and versioned here:
+#
+#   rule_type: managed   An AWS-authored managed Config rule. We own the SELECTION and parameters,
+#                        declared in infra/. Use where AWS already ships the check.
+#   rule_type: guard     A Custom Policy (CloudFormation Guard) rule. We own the LOGIC, inline in
+#                        `guard:` below and provisioned from infra/guard/. Guard rules are the only
+#                        kind that also support PROACTIVE (pre-deployment) evaluation — see item 4.
+#
+# Fields per rule:
+#   id / title / severity / resource_type / rationale   metadata carried onto every finding
+#   config_rule     REQUIRED — the AWS Config rule name config_compliance.py reads compliance from
+#   rule_type       managed | guard
+#   guard           for rule_type: guard — the CloudFormation Guard source (also written to
+#                   infra/guard/<config_rule>.guard by the provisioner; this copy is the source of
+#                   truth the demo shows on stage)
+#   intent          human-readable description of what compliant means (documentation only; the
+#                   evaluator no longer lives here — it lives in the Config rule named above)
+#   remediation     optional — the SSM Automation document + parameters propose_remediation() fills
+#     change        REQUIRED inside remediation — one plain sentence saying exactly what the
+#                   document will change on the resource. Shown in the APPROVAL REQUIRED panel so
+#                   the human approves a described change, not a document name.
+#   exception_allowed   optional (default false) — may a resource opt out of this rule with the
+#                   exception tag below? Leave it off for rules with no legitimate exception.
+#
+# Exceptions. A resource tagged `<tag_key>=<rule id>` (several ids: comma-separated) is reported as
+# EXCEPTED instead of NON_COMPLIANT for that rule, and is never remediated. Only rules marked
+# `exception_allowed: true` honour the tag. The agent cannot set tags (IAM denies ec2:Create*
+# through the MCP path), so an exception is always a human decision made outside the agent.
+exceptions:
+  tag_key: PostureException
+
+version: 1
+name: sec434-baseline
+description: Baseline guardrails for the SEC434 demo org
+
+rules:
+  - id: S3-001
+    title: S3 buckets must block all public access
+    severity: HIGH
+    resource_type: AWS::S3::Bucket
+    rationale: Public buckets are the most common data-exposure root cause.
+    config_rule: sec434-s3-bucket-level-public-access-prohibited
+    rule_type: managed
+    intent: >-
+      All four S3 Block Public Access settings (blockPublicAcls, blockPublicPolicy,
+      ignorePublicAcls, restrictPublicBuckets) must be enabled at the bucket level.
+    remediation:
+      config_rule: sec434-s3-bucket-level-public-access-prohibited
+      document: AWSConfigRemediation-ConfigureS3BucketPublicAccessBlock
+      change: >-
+        Turn on all four Block Public Access settings on bucket {{resourceName}}
+        (BlockPublicAcls, IgnorePublicAcls, BlockPublicPolicy, RestrictPublicBuckets).
+        Objects, bucket policy and ACLs are not modified; anonymous reads stop working.
+      parameters:
+        BucketName: "{{resourceName}}"
+        BlockPublicAcls: "true"
+        BlockPublicPolicy: "true"
+        IgnorePublicAcls: "true"
+        RestrictPublicBuckets: "true"
+
+  - id: S3-002
+    title: S3 buckets must have server-side encryption enabled
+    severity: MEDIUM
+    resource_type: AWS::S3::Bucket
+    config_rule: sec434-s3-default-encryption
+    rule_type: managed
+    intent: A default server-side encryption configuration must be present on the bucket.
+
+  - id: EC2-SG-001
+    title: Security groups must not allow SSH (22) from 0.0.0.0/0
+    severity: HIGH
+    resource_type: AWS::EC2::SecurityGroup
+    rationale: World-open SSH is brute-force bait; use SSM Session Manager instead.
+    config_rule: sec434-restricted-ssh
+    rule_type: managed
+    intent: No ingress permission may open TCP 22 to 0.0.0.0/0.
+    # A bastion host is the one legitimate reason to leave SSH open. The owner records that
+    # decision on the resource: tag PostureException=EC2-SG-001. The agent reports it, never fixes it.
+    exception_allowed: true
+    remediation:
+      config_rule: sec434-restricted-ssh
+      document: AWS-DisablePublicAccessForSecurityGroup
+      change: >-
+        Remove the inbound rules on {{resourceId}} that allow SSH (22) and RDP (3389) from
+        0.0.0.0/0. Rules for other ports (443) stay; the group is not deleted.
+      parameters:
+        GroupId: "{{resourceId}}"
+
+  - id: EC2-SG-002
+    title: Security groups must not allow RDP (3389) from 0.0.0.0/0
+    severity: HIGH
+    resource_type: AWS::EC2::SecurityGroup
+    config_rule: sec434-restricted-rdp
+    rule_type: managed
+    intent: No ingress permission may open TCP 3389 to 0.0.0.0/0.
+    exception_allowed: true
+    remediation:
+      config_rule: sec434-restricted-rdp
+      document: AWS-DisablePublicAccessForSecurityGroup
+      change: >-
+        Remove the inbound rules on {{resourceId}} that allow SSH (22) and RDP (3389) from
+        0.0.0.0/0. Rules for other ports stay; the group is not deleted.
+      parameters:
+        GroupId: "{{resourceId}}"
+
+  # Org-structure rules. AWS Config began recording the AWS Organizations resource family in the
+  # Sep 2 2026 launch (AWS::Organizations::Account / ::Organization / ::Policy / ::ResourcePolicy).
+  # No AWS-managed rule covers these, so they are Custom Policy (Guard) rules — the logic is ours,
+  # inline below and provisioned from infra/guard/.
+  - id: ORG-001
+    title: Member accounts must carry an Owner tag
+    severity: MEDIUM
+    resource_type: AWS::Organizations::Account
+    rationale: An unowned account has no one accountable for its spend or its security posture.
+    config_rule: sec434-org-account-owner-tag
+    rule_type: guard
+    intent: Every AWS::Organizations::Account configuration item must have a non-empty Owner tag.
+    guard: |
+      rule account_must_have_owner_tag {
+        configuration.Tags[ Key == "Owner" ] not empty
+        some configuration.Tags[ Key == "Owner" ].Value != ""
+      }
+
+  - id: ORG-002
+    title: Customer-managed service control policies must be attached to a target
+    severity: MEDIUM
+    resource_type: AWS::Organizations::Policy
+    rationale: >-
+      An unattached customer SCP is dead config: it restricts nothing and misleads anyone
+      auditing the org's guardrails. (AWS-managed policies such as FullAWSAccess are expected
+      to exist, so this rule only asserts an attachment once a policy is present.)
+    config_rule: sec434-org-scp-attached
+    rule_type: guard
+    intent: Every AWS::Organizations::Policy must list at least one attachment target.
+    guard: |
+      rule scp_must_be_attached {
+        configuration.Targets not empty
+      }
+
+  - id: TAG-001
+    title: Workload resources must carry an Owner tag
+    severity: LOW
+    resource_type: "*"
+    config_rule: sec434-required-owner-tag
+    rule_type: managed
+    intent: Every taggable resource must carry a non-empty Owner tag (managed rule 'required-tags').
+
+# Fields the agent may need when talking about drift. diff_config() ignores these noisy
+# attributes so a "what changed" answer is about intent, not timestamps.
+drift_ignore:
+  - configurationItemCaptureTime
+  - configurationStateId
+  - configurationItemMD5Hash
+  - relatedEvents
+  - version

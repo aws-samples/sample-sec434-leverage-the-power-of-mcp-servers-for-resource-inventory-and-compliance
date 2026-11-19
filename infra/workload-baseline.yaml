@@ -1,0 +1,324 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  SEC434 workload baseline (deploy in EVERY Region you want governed): AWS Config recorder +
+  delivery channel, the managed rules the posture policy pack maps to, and Config remediation
+  configurations that target AWS-owned SSM Automation documents. The Organizations Custom Policy
+  (Guard) rules live in the separate org-guard-rules.yaml stack (home Region only). Nothing here
+  auto-remediates; the agent triggers remediation via StartRemediationExecution after human approval.
+
+Parameters:
+  RecorderName:
+    Type: String
+    Default: sec434-recorder
+  DeliveryBucketName:
+    Type: String
+    Description: >-
+      Globally-unique S3 bucket for Config snapshots/history. Created only in the FIRST Region
+      (set CreateDeliveryBucket=true there); other Regions reuse it.
+  CreateDeliveryBucket:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "true"
+  RecordGlobalResources:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "false"
+    Description: Record IAM and other global resource types in this Region (set true in exactly ONE Region).
+  OwnerTag:
+    Type: String
+    Default: platform-governance
+  GovernedBucketNamePattern:
+    Type: String
+    Default: "acme-*"
+    Description: >-
+      Bucket-name pattern (IAM wildcard) the remediation role may set Block Public Access on.
+      Scopes the S3 remediation to the buckets this baseline governs; everything else stays
+      report-only. The default matches the buckets infra/seed-drift.sh creates.
+
+Conditions:
+  MakeBucket: !Equals [!Ref CreateDeliveryBucket, "true"]
+  RecordGlobal: !Equals [!Ref RecordGlobalResources, "true"]
+  ReuseBucket: !Not [!Condition MakeBucket]
+
+Resources:
+  # ------------------------------------------------------------------ delivery (first Region only)
+  # Server access logs for the delivery bucket land here. A log bucket cannot usefully log to
+  # itself, so this one has no LoggingConfiguration (checkov CKV_AWS_18 is the known exception).
+  DeliveryAccessLogsBucket:
+    Type: AWS::S3::Bucket
+    Condition: MakeBucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    # checkov:skip=CKV_AWS_18:This IS the access-log bucket; S3 does not log a bucket to itself.
+    Properties:
+      BucketName: !Sub ${DeliveryBucketName}-logs
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      VersioningConfiguration: { Status: Enabled }
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      Tags:
+        - { Key: Owner, Value: !Ref OwnerTag }
+
+  # With BucketOwnerEnforced the log delivery principal is authorized by bucket policy, not ACL.
+  DeliveryAccessLogsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: MakeBucket
+    Properties:
+      Bucket: !Ref DeliveryAccessLogsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: S3ServerAccessLogsPolicy
+            Effect: Allow
+            Principal: { Service: logging.s3.amazonaws.com }
+            Action: s3:PutObject
+            Resource: !Sub arn:${AWS::Partition}:s3:::${DeliveryBucketName}-logs/config-delivery/*
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:s3:::${DeliveryBucketName}
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  DeliveryBucket:
+    Type: AWS::S3::Bucket
+    Condition: MakeBucket
+    DependsOn: DeliveryAccessLogsBucketPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Ref DeliveryBucketName
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      VersioningConfiguration: { Status: Enabled }
+      LoggingConfiguration:
+        DestinationBucketName: !Ref DeliveryAccessLogsBucket
+        LogFilePrefix: config-delivery/
+      Tags:
+        - { Key: Owner, Value: !Ref OwnerTag }
+
+  DeliveryBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: MakeBucket
+    Properties:
+      Bucket: !Ref DeliveryBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AWSConfigBucketPermissionsCheck
+            Effect: Allow
+            Principal: { Service: config.amazonaws.com }
+            Action: [s3:GetBucketAcl, s3:ListBucket]
+            Resource: !Sub arn:${AWS::Partition}:s3:::${DeliveryBucketName}
+            Condition:
+              StringEquals: { "AWS:SourceAccount": !Ref AWS::AccountId }
+          - Sid: AWSConfigBucketDelivery
+            Effect: Allow
+            Principal: { Service: config.amazonaws.com }
+            Action: s3:PutObject
+            Resource: !Sub arn:${AWS::Partition}:s3:::${DeliveryBucketName}/AWSLogs/${AWS::AccountId}/Config/*
+            Condition:
+              StringEquals:
+                s3:x-amz-acl: bucket-owner-full-control
+                "AWS:SourceAccount": !Ref AWS::AccountId
+
+  # ------------------------------------------------------------------ recorder
+  # Uses the Config service-linked role AWSServiceRoleForConfig. Most accounts already have it;
+  # if yours doesn't: aws iam create-service-linked-role --aws-service-name config.amazonaws.com
+  Recorder:
+    Type: AWS::Config::ConfigurationRecorder
+    Properties:
+      Name: !Ref RecorderName
+      RoleARN: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/config.amazonaws.com/AWSServiceRoleForConfig
+      RecordingGroup:
+        AllSupported: true
+        IncludeGlobalResourceTypes: !If [RecordGlobal, true, false]
+      RecordingMode:
+        RecordingFrequency: CONTINUOUS
+
+  # Two flavours of the same channel so the "we create the bucket" path can DependsOn the bucket
+  # policy (Config validates bucket permissions when the channel is created). CloudFormation does
+  # not allow DependsOn across differing conditions, hence the split.
+  DeliveryChannelNewBucket:
+    Type: AWS::Config::DeliveryChannel
+    Condition: MakeBucket
+    DependsOn: DeliveryBucketPolicy
+    Properties:
+      Name: sec434-delivery
+      S3BucketName: !Ref DeliveryBucket
+      ConfigSnapshotDeliveryProperties:
+        DeliveryFrequency: TwentyFour_Hours
+
+  DeliveryChannelExistingBucket:
+    Type: AWS::Config::DeliveryChannel
+    Condition: ReuseBucket
+    Properties:
+      Name: sec434-delivery
+      S3BucketName: !Ref DeliveryBucketName
+      ConfigSnapshotDeliveryProperties:
+        DeliveryFrequency: TwentyFour_Hours
+
+  # ------------------------------------------------------------------ remediation role (SSM assumes)
+  RemediationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub sec434-config-remediation-${AWS::Region}
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ssm.amazonaws.com }
+            Action: sts:AssumeRole
+      # Exactly what the two AWS-owned SSM documents call, and nothing else (read from the
+      # documents' mainSteps and confirmed against CloudTrail for the role's Automation-* sessions):
+      #   AWS-DisablePublicAccessForSecurityGroup           -> ec2:RevokeSecurityGroupIngress,
+      #                                                        ec2:DescribeSecurityGroups
+      #   AWSConfigRemediation-ConfigureS3BucketPublicAccessBlock -> s3:PutBucketPublicAccessBlock,
+      #                                                        s3:GetBucketPublicAccessBlock
+      # Neither document nests another automation, so this role needs no ssm:* and no
+      # iam:PassRole. (The CALLER of StartRemediationExecution, the agent role, does need
+      # ssm:StartAutomationExecution + iam:PassRole on this role, because Config starts the
+      # automation as the caller. Those live in org-aggregator.yaml.)
+      Policies:
+        - PolicyName: remediate-baseline
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Describe* has no resource-level permissions; "*" is the only valid scope.
+              - Sid: DescribeIsNotScopable
+                Effect: Allow
+                Action: ec2:DescribeSecurityGroups
+                Resource: "*"
+              # The write is scoped three ways: this Region and account only (the role is
+              # per-Region); the group must carry the ownership tag (unowned resources are
+              # reported, not changed: someone has to claim them first); and it must NOT carry the
+              # exception tag. The posture server already refuses to plan a remediation for an
+              # EXCEPTED resource -- this makes IAM enforce the same decision, so a bug in the
+              # server or a model that talks it into a plan still cannot touch the bastion. The tag
+              # keys are literal because IAM condition keys cannot be parameterized; they match the
+              # REQUIRED_TAGS rule below (Owner) and the policy pack's exceptions.tag_key.
+              - Sid: RevokeOnlyOwnedNonExceptedGroups
+                Effect: Allow
+                Action: ec2:RevokeSecurityGroupIngress
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*
+                Condition:
+                  "Null":
+                    aws:ResourceTag/Owner: "false"
+                    aws:ResourceTag/PostureException: "true"
+              # S3 bucket ARNs carry no account or Region, and tag conditions on buckets need ABAC
+              # enabled per bucket, so the scope here is a bucket-name pattern (the buckets this
+              # baseline governs) plus the owning account. Setting Block Public Access to true is
+              # the only thing the document can do with these.
+              - Sid: BlockPublicAccessOnGovernedBuckets
+                Effect: Allow
+                Action:
+                  - s3:PutBucketPublicAccessBlock
+                  - s3:GetBucketPublicAccessBlock
+                Resource: !Sub arn:${AWS::Partition}:s3:::${GovernedBucketNamePattern}
+                Condition:
+                  StringEquals:
+                    s3:ResourceAccount: !Ref AWS::AccountId
+      Tags:
+        - { Key: Owner, Value: !Ref OwnerTag }
+
+  # ------------------------------------------------------------------ rules (ids match policy pack remediation.config_rule)
+  S3PublicAccessRule:
+    Type: AWS::Config::ConfigRule
+    DependsOn: Recorder
+    Properties:
+      ConfigRuleName: sec434-s3-bucket-level-public-access-prohibited
+      Scope: { ComplianceResourceTypes: [AWS::S3::Bucket] }
+      Source: { Owner: AWS, SourceIdentifier: S3_BUCKET_LEVEL_PUBLIC_ACCESS_PROHIBITED }
+
+  S3PublicAccessRemediation:
+    Type: AWS::Config::RemediationConfiguration
+    Properties:
+      ConfigRuleName: !Ref S3PublicAccessRule
+      TargetType: SSM_DOCUMENT
+      TargetId: AWSConfigRemediation-ConfigureS3BucketPublicAccessBlock
+      Automatic: false
+      MaximumAutomaticAttempts: 1
+      RetryAttemptSeconds: 60
+      Parameters:
+        AutomationAssumeRole:
+          StaticValue: { Values: [!GetAtt RemediationRole.Arn] }
+        BucketName:
+          ResourceValue: { Value: RESOURCE_ID }
+        BlockPublicAcls: { StaticValue: { Values: ["true"] } }
+        BlockPublicPolicy: { StaticValue: { Values: ["true"] } }
+        IgnorePublicAcls: { StaticValue: { Values: ["true"] } }
+        RestrictPublicBuckets: { StaticValue: { Values: ["true"] } }
+
+  RestrictedSshRule:
+    Type: AWS::Config::ConfigRule
+    DependsOn: Recorder
+    Properties:
+      ConfigRuleName: sec434-restricted-ssh
+      Scope: { ComplianceResourceTypes: [AWS::EC2::SecurityGroup] }
+      Source: { Owner: AWS, SourceIdentifier: INCOMING_SSH_DISABLED }
+
+  RestrictedSshRemediation:
+    Type: AWS::Config::RemediationConfiguration
+    Properties:
+      ConfigRuleName: !Ref RestrictedSshRule
+      TargetType: SSM_DOCUMENT
+      TargetId: AWS-DisablePublicAccessForSecurityGroup
+      Automatic: false
+      MaximumAutomaticAttempts: 1
+      RetryAttemptSeconds: 60
+      Parameters:
+        AutomationAssumeRole:
+          StaticValue: { Values: [!GetAtt RemediationRole.Arn] }
+        GroupId:
+          ResourceValue: { Value: RESOURCE_ID }
+        IpAddressToBlock: { StaticValue: { Values: ["0.0.0.0/0"] } }
+
+  RestrictedRdpRule:
+    Type: AWS::Config::ConfigRule
+    DependsOn: Recorder
+    Properties:
+      ConfigRuleName: sec434-restricted-rdp
+      Scope: { ComplianceResourceTypes: [AWS::EC2::SecurityGroup] }
+      InputParameters: { blockedPort1: "3389" }
+      Source: { Owner: AWS, SourceIdentifier: RESTRICTED_INCOMING_TRAFFIC }
+
+  S3EncryptionRule:
+    Type: AWS::Config::ConfigRule
+    DependsOn: Recorder
+    Properties:
+      ConfigRuleName: sec434-s3-default-encryption
+      Scope: { ComplianceResourceTypes: [AWS::S3::Bucket] }
+      Source: { Owner: AWS, SourceIdentifier: S3_BUCKET_SERVER_SIDE_ENCRYPTION_ENABLED }
+
+  RequiredTagsRule:
+    Type: AWS::Config::ConfigRule
+    DependsOn: Recorder
+    Properties:
+      ConfigRuleName: sec434-required-owner-tag
+      Scope: { ComplianceResourceTypes: [AWS::S3::Bucket, AWS::EC2::SecurityGroup, AWS::EC2::Instance] }
+      InputParameters: { tag1Key: Owner }
+      Source: { Owner: AWS, SourceIdentifier: REQUIRED_TAGS }
+
+  # ------------------------------------------------------------------ Custom Policy (Guard) rules
+  # The two AWS Organizations Custom Policy (Guard) rules (ORG-001 / ORG-002) live in a SEPARATE
+  # stack, infra/org-guard-rules.yaml (deployed by deploy.sh in the home Region only). They were
+  # moved out of this stack because they are home-Region-only and do NOT depend on the delivery
+  # channel -- keeping them here entangled rules that need only the recorder with a delivery
+  # channel that an account may have only one of, which stalled stack updates when the channel
+  # could not stabilize. See org-guard-rules.yaml for the rules and their Guard source.
+
+Outputs:
+  RecorderName: { Value: !Ref Recorder }
+  RemediationRoleArn: { Value: !GetAtt RemediationRole.Arn }
