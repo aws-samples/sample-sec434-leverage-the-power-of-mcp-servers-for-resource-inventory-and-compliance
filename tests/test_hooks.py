@@ -11,7 +11,7 @@ import pytest
 from strands import Agent, tool
 from strands.models.model import Model
 
-from agent.hooks import ReplayCache, ToolAllowList
+from agent.hooks import ReplayCache, ToolAllowList, WriteGate, classify
 
 # --------------------------------------------------------------------------- scripted model
 
@@ -130,11 +130,78 @@ def test_allow_list_passes_posture_and_run_script():
     agent = Agent(
         model=model,
         tools=TOOLS,
-        hooks=[ToolAllowList()],
+        hooks=[ToolAllowList(), WriteGate(allow_write=True)],
         callback_handler=None,
     )
     agent("go")
     assert [c[0] for c in CALLS] == ["posture_evaluate_policy", "aws_aws___run_script"]
+
+
+# --------------------------------------------------------------------------- write gate
+
+
+@pytest.mark.parametrize(
+    "code,blocked",
+    [
+        (
+            "cfg = boto3.client('config'); "
+            "cfg.select_aggregate_resource_config(Expression='SELECT *')",
+            False,
+        ),
+        ("s3 = boto3.client('s3'); s3.list_buckets()", False),
+        (
+            "c = boto3.client('config'); "
+            "c.get_resource_config_history(resourceType='x', resourceId='y')",
+            False,
+        ),
+        ("c = boto3.client('config'); c.describe_config_rules()", False),
+        ("p = client.get_paginator('list_buckets'); [x for x in p.paginate()]", False),
+        (
+            "import json; r = c.select_aggregate_resource_config(Expression=q); "
+            "out.append(json.loads(r['Results'][0])); print(json.dumps(out))",
+            False,
+        ),
+        ("s3 = boto3.client('s3'); s3.put_public_access_block(Bucket='b')", True),
+        ("c = boto3.client('config'); c.start_remediation_execution(ConfigRuleName='r')", True),
+        ("ec2 = boto3.client('ec2'); ec2.revoke_security_group_ingress(GroupId='sg')", True),
+        ("s3.delete_bucket(Bucket='b')", True),
+    ],
+)
+def test_classify_run_script(code, blocked):
+    verdict = classify("aws_aws___run_script", {"code": code})
+    assert (verdict is not None) == blocked, verdict
+
+
+def test_write_gate_blocks_write_in_read_only_mode():
+    model = ScriptedModel(
+        [("aws_aws___run_script", {"code": "boto3.client('s3').delete_bucket(Bucket='b')"})]
+    )
+    gate = WriteGate(allow_write=False)
+    agent = Agent(model=model, tools=TOOLS, hooks=[ToolAllowList(), gate], callback_handler=None)
+    agent("go")
+    assert CALLS == []
+    assert gate.blocked[0]["tool"] == "aws_aws___run_script"
+    assert "read-only" in _last_tool_result_text(model)
+
+
+def test_write_gate_allows_reads_in_read_only_mode():
+    model = ScriptedModel([("aws_aws___run_script", {"code": "boto3.client('s3').list_buckets()"})])
+    agent = Agent(
+        model=model,
+        tools=TOOLS,
+        hooks=[ToolAllowList(), WriteGate(allow_write=False)],
+        callback_handler=None,
+    )
+    agent("go")
+    assert len(CALLS) == 1
+
+
+def test_write_gate_ignores_posture_tools():
+    model = ScriptedModel([("posture_evaluate_policy", {"configuration_items": "{}"})])
+    gate = WriteGate(allow_write=False)
+    agent = Agent(model=model, tools=TOOLS, hooks=[gate], callback_handler=None)
+    agent("go")
+    assert gate.blocked == [] and len(CALLS) == 1
 
 
 # --------------------------------------------------------------------------- replay
