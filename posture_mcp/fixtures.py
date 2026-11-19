@@ -6,6 +6,7 @@ env var is set (tests, rehearsal). Live runs leave them unset and get real boto3
     POSTURE_COMPLIANCE_FIXTURE  JSON {config_rule: [EvaluationResult, ...]}  -> evaluate_policy
                                 plus optional "_tags": {resource_id: {key: value}} for exceptions
                                 and optional "_events": [CloudTrail Event, ...] for who changed it
+    POSTURE_PROACTIVE_FIXTURE   JSON {compliance, status, ...}               -> evaluate_proposed
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ class FixtureConfigClient:
     A Config rule absent from the compliance fixture raises, mimicking NoSuchConfigRuleException.
     """
 
-    def __init__(self, compliance_path: str | None):
+    def __init__(self, compliance_path: str | None, proactive_path: str | None = None):
         self._results: dict[str, list[dict[str, Any]]] = {}
         self._tags: dict[str, dict[str, str]] = {}
         self._events: list[dict[str, Any]] = []
@@ -32,6 +33,10 @@ class FixtureConfigClient:
             self._tags = self._results.pop("_tags", {})
             # Optional "_events": CloudTrail Events (LookupEvents shape) feed who-changed-it.
             self._events = self._results.pop("_events", [])
+        self._proactive: dict[str, Any] = {}
+        if proactive_path:
+            with open(proactive_path) as fh:
+                self._proactive = json.load(fh)
 
     # ------------------------------------------------------------ reactive (evaluate_policy)
 
@@ -60,3 +65,33 @@ class FixtureConfigClient:
             if not wanted or any(r.get("ResourceName") in wanted for r in ev.get("Resources", []))
         ]
         return {"Events": hits}
+
+    # ------------------------------------------------------------ proactive (evaluate_proposed)
+
+    def start_resource_evaluation(self, **kwargs: Any) -> dict[str, Any]:
+        return {"ResourceEvaluationId": self._proactive.get("evaluation_id", "fixture-eval-1")}
+
+    def get_resource_evaluation_summary(self, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "ResourceEvaluationId": kwargs["ResourceEvaluationId"],
+            "EvaluationMode": "PROACTIVE",
+            "EvaluationStatus": {"Status": self._proactive.get("status", "SUCCEEDED")},
+            "Compliance": self._proactive.get("compliance", "COMPLIANT"),
+        }
+
+    def get_compliance_details_by_resource(self, **kwargs: Any) -> dict[str, Any]:
+        rule = self._proactive.get("config_rule", "sec434-proactive-s3-public-access")
+        return {
+            "EvaluationResults": [
+                {
+                    "EvaluationResultIdentifier": {
+                        "EvaluationResultQualifier": {
+                            "ConfigRuleName": rule,
+                            "EvaluationMode": "PROACTIVE",
+                        },
+                        "ResourceEvaluationId": kwargs.get("ResourceEvaluationId"),
+                    },
+                    "ComplianceType": self._proactive.get("compliance", "COMPLIANT"),
+                }
+            ]
+        }

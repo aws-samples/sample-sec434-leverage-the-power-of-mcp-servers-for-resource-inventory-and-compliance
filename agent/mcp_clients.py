@@ -49,14 +49,16 @@ def posture_mcp_client(
     profile: str | None,
     on_elicit: ElicitHandler,
     approval_secret: str | None = None,
+    mode: str = "reactive",
 ) -> MCPClient:
     """Our posture server as a child process of the agent, inheriting the operator's creds.
 
     `approval_secret` is shared with the server so it can verify approval tokens attached by the
     agent's ApprovalGate hook (see agent/hooks.py). Elicitation is also wired for hosts that
-    support server-initiated requests.
+    support server-initiated requests. `mode` (reactive|proactive) selects which posture tools the
+    server registers — proactive adds evaluate_proposed.
     """
-    env = {**os.environ, "AWS_REGION": region}
+    env = {**os.environ, "AWS_REGION": region, "POSTURE_MODE": mode}
     if profile:
         # The server must run as the SAME identity the agent chose. botocore reads
         # AWS_DEFAULT_PROFILE before AWS_PROFILE, so an inherited AWS_DEFAULT_PROFILE would
