@@ -1,6 +1,6 @@
 """posture-mcp: the thin policy layer the model cannot bypass.
 
-Four reactive tools. AWS access stays generic (the AWS MCP Server); *our*
+Four reactive tools plus one proactive tool. AWS access stays generic (the AWS MCP Server); *our*
 semantics live here:
 
     evaluate_policy      -> findings            (read-only: Config rule compliance + tag exceptions)
@@ -8,9 +8,12 @@ semantics live here:
                                                   LookupEvents for who changed it)
     propose_remediation  -> plan                (pure, no AWS; says what will change)
     request_approval     -> human decision, then (optionally) the ONE write
+    evaluate_proposed    -> proactive verdict    (read-only: StartResourceEvaluation, PROACTIVE)
+                                                  registered only when POSTURE_MODE=proactive
 
 Run:  python -m posture_mcp.server            (stdio; the agent spawns this)
 Env:  POSTURE_POLICY_PACK   path to a policy YAML (default: policies/baseline.yaml)
+      POSTURE_MODE          reactive (default) | proactive  (proactive registers evaluate_proposed)
       POSTURE_ALLOW_WRITE   1 to allow request_approval to execute approved plans
       POSTURE_APPROVAL_MODE elicit (default) | auto-approve | auto-deny  (tests / replay)
       POSTURE_COMPLIANCE_FIXTURE  path to a JSON {config_rule: [EvaluationResult]} file; when set,
@@ -18,6 +21,8 @@ Env:  POSTURE_POLICY_PACK   path to a policy YAML (default: policies/baseline.ya
                             An optional "_tags": {resource_id: {key: value}} entry feeds the
                             exception-tag lookup; an optional "_events": [CloudTrail Event] list
                             feeds diff_config's who-changed-it lookup.
+      POSTURE_PROACTIVE_FIXTURE   path to a JSON {compliance, status} file; when set,
+                            evaluate_proposed reads it instead of live Config (tests / rehearsal)
       AWS_PROFILE / AWS_REGION standard boto3 resolution for the read-only + write client
 """
 
@@ -35,7 +40,16 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
-from posture_mcp import approval, config_compliance, drift, exceptions, policy, remediation, who
+from posture_mcp import (
+    approval,
+    config_compliance,
+    drift,
+    exceptions,
+    policy,
+    proactive,
+    remediation,
+    who,
+)
 from posture_mcp.coerce import as_items, as_rule_ids
 from posture_mcp.fixtures import FixtureConfigClient
 
@@ -82,10 +96,11 @@ def _aws(service: str, region: str | None = None):
 
 def _config_client(region: str | None = None):
     """The AWS Config client the tools call: real boto3, or the offline fixture (fixtures.py)
-    when POSTURE_COMPLIANCE_FIXTURE is set (tests, rehearsal)."""
+    when POSTURE_COMPLIANCE_FIXTURE / POSTURE_PROACTIVE_FIXTURE is set (tests, rehearsal)."""
     compliance_fx = os.environ.get("POSTURE_COMPLIANCE_FIXTURE")
-    if compliance_fx:
-        return FixtureConfigClient(compliance_fx)
+    proactive_fx = os.environ.get("POSTURE_PROACTIVE_FIXTURE")
+    if compliance_fx or proactive_fx:
+        return FixtureConfigClient(compliance_fx, proactive_fx)
     return _aws("config", region)
 
 
@@ -163,6 +178,11 @@ def evaluate_policy(
         "excepted_count": sum(f.status == "EXCEPTED" for f in findings),
         "findings": [f.to_dict() for f in findings],
     }
+
+
+# Proactive mode (agent --mode proactive -> POSTURE_MODE=proactive) adds one tool; the wiring
+# lives in posture_mcp/proactive.py so reactive builds add nothing. No-op unless enabled.
+proactive.register(mcp, _config_client)
 
 
 @mcp.tool(

@@ -6,6 +6,7 @@
     uv run agent --chat                       # interactive
 
 Flags are the design decisions:
+    --mode           reactive (detective, default) | proactive (pre-deployment evaluation)
     --allow-write    enables the write path (agent WriteGate + posture server execution)
     --record/--replay  deterministic reruns of recorded tool results
 """
@@ -42,9 +43,10 @@ DEFAULT_MODEL = os.environ.get(
 )
 
 
-def build_system_prompt(region: str, aggregator: str, pack_path: str | None) -> str:
+def build_system_prompt(region: str, aggregator: str, pack_path: str | None, mode: str) -> str:
     pack = policy.load_pack(pack_path)
-    tmpl = (ROOT / "agent" / "prompts" / "system.md").read_text()
+    name = "system-proactive.md" if mode == "proactive" else "system.md"
+    tmpl = (ROOT / "agent" / "prompts" / name).read_text()
     return tmpl.format(
         region=region, aggregator_name=aggregator, policy_summary=policy.summarize_pack(pack)
     )
@@ -121,6 +123,7 @@ class RunConfig(BaseModel):
     record: Path | None = None
     policy_pack: str | None = None
     model_id: str = DEFAULT_MODEL
+    mode: str = "reactive"
 
 
 def make_agent(cfg: RunConfig, callback_handler=None) -> tuple[Agent, list, dict]:
@@ -136,6 +139,7 @@ def make_agent(cfg: RunConfig, callback_handler=None) -> tuple[Agent, list, dict
         profile=cfg.profile,
         on_elicit=approve_at_terminal,
         approval_secret=secret,
+        mode=cfg.mode,
     )
 
     allow = ToolAllowList()
@@ -143,8 +147,13 @@ def make_agent(cfg: RunConfig, callback_handler=None) -> tuple[Agent, list, dict
     approvals = ApprovalGate(secret, ask=ask_at_terminal, actor=cfg.profile or "operator")
     hooks: list = [allow, gate, approvals]
     replay: ReplayCache | None = None
-    # Replay substitutes only the remote/nondeterministic tool surface: the AWS MCP tools.
-    replay_prefixes = ("aws_",)
+    # Replay substitutes only the remote/nondeterministic tool surface. Reactive runs: the AWS MCP
+    # tools (aws_*). Proactive runs: additionally posture_evaluate_proposed, which is Config-backed
+    # (StartResourceEvaluation) and async — the one posture tool that is NOT local/deterministic, so
+    # a recording must serve it for the stage fallback to run with no live Config.
+    replay_prefixes = (
+        ("aws_", "posture_evaluate_proposed") if cfg.mode == "proactive" else ("aws_",)
+    )
     if cfg.replay:
         replay = ReplayCache(cfg.replay, mode="replay", only_prefixes=replay_prefixes)
     elif cfg.record:
@@ -155,7 +164,7 @@ def make_agent(cfg: RunConfig, callback_handler=None) -> tuple[Agent, list, dict
     agent = Agent(
         model=model,
         tools=[aws, gov],
-        system_prompt=build_system_prompt(cfg.region, cfg.aggregator, cfg.policy_pack),
+        system_prompt=build_system_prompt(cfg.region, cfg.aggregator, cfg.policy_pack, cfg.mode),
         hooks=hooks,
         callback_handler=callback_handler,
     )
@@ -168,6 +177,7 @@ def make_agent(cfg: RunConfig, callback_handler=None) -> tuple[Agent, list, dict
 
 def banner(cfg: RunConfig) -> None:
     write_mode = "[bold red]WRITE ENABLED[/]" if cfg.allow_write else "[green]read-only[/]"
+    mode_label = "[bold magenta]PROACTIVE[/]" if cfg.mode == "proactive" else "[cyan]reactive[/]"
     surface = "AWS MCP Server (managed)"
     rep = (
         f" | replay={cfg.replay}"
@@ -176,7 +186,8 @@ def banner(cfg: RunConfig) -> None:
     )
     console.print(
         Panel(
-            f"{write_mode} | {surface} | region={cfg.region} | aggregator={cfg.aggregator}{rep}\n"
+            f"{mode_label} | {write_mode} | {surface} | region={cfg.region} | "
+            f"aggregator={cfg.aggregator}{rep}\n"
             "re:Invent 2026 SEC434 sample code | github.com/aws-samples",
             title="SEC434 posture agent",
         )
@@ -254,6 +265,13 @@ def parse(argv: list[str] | None = None) -> tuple[RunConfig, argparse.Namespace]
     p.add_argument("--record", type=Path, help="record tool results to this JSONL")
     p.add_argument("--policy-pack", help="path to a policy YAML (default: baseline)")
     p.add_argument("--model-id", default=DEFAULT_MODEL)
+    p.add_argument(
+        "--mode",
+        choices=["reactive", "proactive"],
+        default=os.environ.get("POSTURE_MODE", "reactive"),
+        help="reactive (detective: evaluate deployed resources) or proactive "
+        "(pre-deployment: evaluate a proposed configuration before it exists)",
+    )
     a = p.parse_args(argv)
     if not a.chat and not a.question:
         p.error("give a question or --chat")
@@ -266,6 +284,7 @@ def parse(argv: list[str] | None = None) -> tuple[RunConfig, argparse.Namespace]
         record=a.record,
         policy_pack=a.policy_pack,
         model_id=a.model_id,
+        mode=a.mode,
     )
     return cfg, a
 
