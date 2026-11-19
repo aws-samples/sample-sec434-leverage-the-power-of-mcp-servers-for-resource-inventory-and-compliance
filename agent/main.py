@@ -1,22 +1,26 @@
 """posture-agent CLI.
 
     uv run agent "Which S3 buckets across the org are public, and when did they change?"
+    uv run agent --allow-write "Fix the public bucket acme-marketing-assets"
     uv run agent --replay replay/hook.jsonl "Which S3 buckets across the org are public?"
     uv run agent --chat                       # interactive
 
 Flags are the design decisions:
+    --allow-write    enables the write path (agent WriteGate + posture server execution)
     --record/--replay  deterministic reruns of recorded tool results
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import os
 import sys
 import time
 from pathlib import Path
 
 import boto3
+from mcp import types
 from pydantic import BaseModel
 from rich.console import Console
 from rich.panel import Panel
@@ -24,9 +28,9 @@ from rich.prompt import Confirm, Prompt
 from strands import Agent
 from strands.models import BedrockModel
 
-from agent.hooks import ReplayCache, ToolAllowList
+from agent.hooks import ApprovalGate, ReplayCache, ToolAllowList, WriteGate
 from agent.mcp_clients import aws_mcp_client, posture_mcp_client
-from posture_mcp import policy
+from posture_mcp import approval, policy
 
 console = Console()
 ROOT = Path(__file__).resolve().parent.parent
@@ -49,6 +53,42 @@ def build_system_prompt(region: str, aggregator: str, pack_path: str | None) -> 
 # --------------------------------------------------------------------------- human approval
 
 
+def ask_at_terminal(plan_id: str, plan: dict | None = None) -> tuple[bool, str]:
+    """The human-in-the-loop (hook path). Runs in the agent process; the model never sees it.
+
+    `plan` is what the posture server returned from propose_remediation for this plan_id, so the
+    human approves the actual change, not a hash.
+    """
+    if plan:
+        target = plan.get("resource_name") or plan.get("resource_id")
+        params = "\n".join(f"    {k} = {v}" for k, v in (plan.get("parameters") or {}).items())
+        # Only show where it runs when the plan says so; a blank "-" row reads like a bug.
+        where = "".join(
+            f"  {label:<12}: {plan[key]}\n"
+            for label, key in (("Account", "account_id"), ("Region", "region"))
+            if plan.get(key)
+        )
+        change = plan.get("change") or "(the policy pack gives no description)"
+        body = (
+            f"[bold]{plan.get('summary', '')}[/]\n\n"
+            f"  [bold yellow]Change[/]      : {change}\n\n"
+            f"  Fixes       : {plan.get('rule_id')}\n"
+            f"  Resource    : {plan.get('resource_type')} {target}\n"
+            f"{where}"
+            f"  Runs via    : Config rule {plan.get('config_rule')}\n"
+            f"  SSM document: {plan.get('document')}\n"
+            f"  Parameters  :\n{params or '    (none)'}\n\n"
+            f"  plan_id {plan_id}"
+        )
+    else:
+        body = (
+            f"The agent wants to execute remediation plan [bold]{plan_id}[/], but this session\n"
+            "never saw it proposed. [bold red]Do not approve a plan you cannot see.[/]"
+        )
+    console.print(Panel(body, title="[bold red]APPROVAL REQUIRED[/]", border_style="red"))
+    return _confirm_at_terminal()
+
+
 def _confirm_at_terminal() -> tuple[bool, str]:
     """Ask the human. No human (stdin closed, piped input ran out, Ctrl-C) is a denial, not a
     crash: the write must never happen because nobody was there to say no."""
@@ -61,6 +101,14 @@ def _confirm_at_terminal() -> tuple[bool, str]:
     return approve, note
 
 
+async def approve_at_terminal(params: types.ElicitRequestParams) -> types.ElicitResult:
+    """Same decision via MCP elicitation, for hosts that support server-initiated requests."""
+    console.print(Panel(params.message, title="[bold red]APPROVAL REQUIRED[/]", border_style="red"))
+    loop = asyncio.get_running_loop()
+    approve, note = await loop.run_in_executor(None, _confirm_at_terminal)
+    return types.ElicitResult(action="accept", content={"approve": approve, "note": note})
+
+
 # --------------------------------------------------------------------------- wiring
 
 
@@ -68,6 +116,7 @@ class RunConfig(BaseModel):
     region: str
     aggregator: str
     profile: str | None = None
+    allow_write: bool = False
     replay: Path | None = None
     record: Path | None = None
     policy_pack: str | None = None
@@ -78,11 +127,21 @@ def make_agent(cfg: RunConfig, callback_handler=None) -> tuple[Agent, list, dict
     session = boto3.Session(profile_name=cfg.profile, region_name=cfg.region)
     model = BedrockModel(boto_session=session, model_id=cfg.model_id, temperature=0.0)
 
+    secret = approval.new_secret()
     aws = aws_mcp_client(cfg.region, profile=cfg.profile)
-    gov = posture_mcp_client(policy_pack=cfg.policy_pack, region=cfg.region, profile=cfg.profile)
+    gov = posture_mcp_client(
+        allow_write=cfg.allow_write,
+        policy_pack=cfg.policy_pack,
+        region=cfg.region,
+        profile=cfg.profile,
+        on_elicit=approve_at_terminal,
+        approval_secret=secret,
+    )
 
     allow = ToolAllowList()
-    hooks: list = [allow]
+    gate = WriteGate(allow_write=cfg.allow_write)
+    approvals = ApprovalGate(secret, ask=ask_at_terminal, actor=cfg.profile or "operator")
+    hooks: list = [allow, gate, approvals]
     replay: ReplayCache | None = None
     # Replay substitutes only the remote/nondeterministic tool surface: the AWS MCP tools.
     replay_prefixes = ("aws_",)
@@ -103,12 +162,12 @@ def make_agent(cfg: RunConfig, callback_handler=None) -> tuple[Agent, list, dict
     return (
         agent,
         [aws, gov],
-        {"allow": allow, "replay": replay},
+        {"allow": allow, "gate": gate, "approvals": approvals, "replay": replay},
     )
 
 
 def banner(cfg: RunConfig) -> None:
-    write_mode = "[green]read-only[/]"
+    write_mode = "[bold red]WRITE ENABLED[/]" if cfg.allow_write else "[green]read-only[/]"
     surface = "AWS MCP Server (managed)"
     rep = (
         f" | replay={cfg.replay}"
@@ -164,6 +223,16 @@ def _footer(state: dict, t0: float) -> None:
     bits = [f"{time.time() - t0:.1f}s"]
     if state["allow"].denied:
         bits.append(f"allow-list denied: {state['allow'].denied}")
+    if state["gate"].blocked:
+        bits.append(f"write-gate blocked: {[b['tool'] for b in state['gate'].blocked]}")
+    if state["approvals"].decisions:
+        bits.append(
+            "approvals: "
+            + ", ".join(
+                f"{d['plan_id']}={'APPROVED' if d['approved'] else 'DENIED'}"
+                for d in state["approvals"].decisions
+            )
+        )
     if state["replay"] and state["replay"].mode == "replay":
         bits.append(f"replay hits={state['replay'].hits} misses={state['replay'].misses}")
     console.print("[dim]" + " | ".join(bits) + "[/]")
@@ -180,6 +249,7 @@ def parse(argv: list[str] | None = None) -> tuple[RunConfig, argparse.Namespace]
     p.add_argument(
         "--aggregator", default=os.environ.get("CONFIG_AGGREGATOR", "sec434-org-aggregator")
     )
+    p.add_argument("--allow-write", action="store_true", help="enable the remediation write path")
     p.add_argument("--replay", type=Path, help="serve recorded tool results from this JSONL")
     p.add_argument("--record", type=Path, help="record tool results to this JSONL")
     p.add_argument("--policy-pack", help="path to a policy YAML (default: baseline)")
@@ -191,6 +261,7 @@ def parse(argv: list[str] | None = None) -> tuple[RunConfig, argparse.Namespace]
         region=a.region,
         aggregator=a.aggregator,
         profile=a.profile,
+        allow_write=a.allow_write,
         replay=a.replay,
         record=a.record,
         policy_pack=a.policy_pack,

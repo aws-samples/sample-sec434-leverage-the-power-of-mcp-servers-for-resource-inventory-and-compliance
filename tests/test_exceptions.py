@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import json
 
-from posture_mcp import exceptions
+import pytest
+
+from posture_mcp import exceptions, remediation
 from posture_mcp.policy import Finding
 
 
@@ -101,6 +103,13 @@ def test_compliant_findings_are_not_looked_up(pack):
     client = FakeTagClient({})
     (f,) = exceptions.apply(client, pack, [_sg_finding("sg-1", status="COMPLIANT")])
     assert f.status == "COMPLIANT" and client.queries == []
+
+
+def test_excepted_finding_cannot_be_remediated(pack):
+    f = _sg_finding("sg-bastion", status="EXCEPTED")
+    f.exception = "PostureException=EC2-SG-001"
+    with pytest.raises(remediation.RemediationError, match="EXCEPTED.*PostureException"):
+        remediation.build_plan(f.to_dict(), pack)
 
 
 def test_tag_key_comes_from_the_pack(pack):

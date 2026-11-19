@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Awaitable, Callable
 
-from mcp import StdioServerParameters
+from mcp import StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 from strands.tools.mcp import MCPClient
 
 AWS_MCP_ENDPOINT = os.environ.get("AWS_MCP_ENDPOINT", "https://aws-mcp.us-east-1.api.aws/mcp")
+
+ElicitHandler = Callable[[types.ElicitRequestParams], Awaitable[types.ElicitResult]]
 
 
 def aws_mcp_client(region: str, *, profile: str | None = None) -> MCPClient:
@@ -40,11 +43,19 @@ def aws_mcp_client(region: str, *, profile: str | None = None) -> MCPClient:
 
 def posture_mcp_client(
     *,
+    allow_write: bool,
     policy_pack: str | None,
     region: str,
     profile: str | None,
+    on_elicit: ElicitHandler,
+    approval_secret: str | None = None,
 ) -> MCPClient:
-    """Our posture server as a child process of the agent, inheriting the operator's creds."""
+    """Our posture server as a child process of the agent, inheriting the operator's creds.
+
+    `approval_secret` is shared with the server so it can verify approval tokens attached by the
+    agent's ApprovalGate hook (see agent/hooks.py). Elicitation is also wired for hosts that
+    support server-initiated requests.
+    """
     env = {**os.environ, "AWS_REGION": region}
     if profile:
         # The server must run as the SAME identity the agent chose. botocore reads
@@ -52,13 +63,23 @@ def posture_mcp_client(
         # silently point the server at another profile. Found live 2026-10-29.
         env["AWS_PROFILE"] = profile
         env.pop("AWS_DEFAULT_PROFILE", None)
+    if allow_write:
+        env["POSTURE_ALLOW_WRITE"] = "1"
+    else:
+        env.pop("POSTURE_ALLOW_WRITE", None)
     if policy_pack:
         env["POSTURE_POLICY_PACK"] = policy_pack
+    if approval_secret:
+        env["POSTURE_APPROVAL_SECRET"] = approval_secret
     params = StdioServerParameters(
         command=sys.executable, args=["-m", "posture_mcp.server"], env=env
     )
 
+    async def _elicitation_callback(context, params_: types.ElicitRequestParams):
+        return await on_elicit(params_)
+
     return MCPClient(
         lambda: stdio_client(params),
         prefix="posture",
+        elicitation_callback=_elicitation_callback,
     )

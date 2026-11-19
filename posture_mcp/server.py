@@ -1,35 +1,41 @@
 """posture-mcp: the thin policy layer the model cannot bypass.
 
-Two tools, for now. AWS access stays generic (the AWS MCP Server); *our*
+Four reactive tools. AWS access stays generic (the AWS MCP Server); *our*
 semantics live here:
 
     evaluate_policy      -> findings            (read-only: Config rule compliance + tag exceptions)
     diff_config          -> drift summary       (read-only: GetResourceConfigHistory + CloudTrail
                                                   LookupEvents for who changed it)
+    propose_remediation  -> plan                (pure, no AWS; says what will change)
+    request_approval     -> human decision, then (optionally) the ONE write
 
 Run:  python -m posture_mcp.server            (stdio; the agent spawns this)
 Env:  POSTURE_POLICY_PACK   path to a policy YAML (default: policies/baseline.yaml)
+      POSTURE_ALLOW_WRITE   1 to allow request_approval to execute approved plans
+      POSTURE_APPROVAL_MODE elicit (default) | auto-approve | auto-deny  (tests / replay)
       POSTURE_COMPLIANCE_FIXTURE  path to a JSON {config_rule: [EvaluationResult]} file; when set,
                             evaluate_policy reads it instead of live Config (tests / rehearsal).
                             An optional "_tags": {resource_id: {key: value}} entry feeds the
                             exception-tag lookup; an optional "_events": [CloudTrail Event] list
                             feeds diff_config's who-changed-it lookup.
-      AWS_PROFILE / AWS_REGION standard boto3 resolution
+      AWS_PROFILE / AWS_REGION standard boto3 resolution for the read-only + write client
 """
 
 from __future__ import annotations
 
+import json
 import os
 from typing import Annotated, Any
 
 import boto3
 from botocore.exceptions import ClientError
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.shared.exceptions import MCPError
 from mcp.types import ToolAnnotations
-from pydantic import Field
+from pydantic import BaseModel, Field
 
-from posture_mcp import config_compliance, drift, exceptions, policy, who
+from posture_mcp import approval, config_compliance, drift, exceptions, policy, remediation, who
 from posture_mcp.coerce import as_items, as_rule_ids
 from posture_mcp.fixtures import FixtureConfigClient
 
@@ -38,12 +44,15 @@ mcp = MCPServer(
     instructions=(
         "Org posture tools for AWS Config data. Call evaluate_policy to read the org policy "
         "pack's compliance from AWS Config (optionally scoped to rule_ids); call diff_config to "
-        "explain drift. An EXCEPTED finding is an accepted exception (tagged on the resource): "
+        "explain drift; call propose_remediation on a NON_COMPLIANT finding; call request_approval "
+        "with the returned plan_id. Approval is a human decision — never assume it, never retry a "
+        "DENIED plan. An EXCEPTED finding is an accepted exception (tagged on the resource): "
         "report it, never remediate it."
     ),
 )
 
 _PACK: dict[str, Any] | None = None
+_LEDGER = remediation.Ledger()
 
 
 def pack() -> dict[str, Any]:
@@ -216,6 +225,94 @@ def diff_config(
         _cloudtrail_client(region), resource_id, history[0], history[-1]
     )
     return out
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Propose remediation", read_only_hint=True, open_world_hint=False
+    )
+)
+def propose_remediation(
+    finding: Annotated[Any, Field(description="One NON_COMPLIANT finding from evaluate_policy")],
+) -> dict[str, Any]:
+    """Build a remediation plan for a finding. Side-effect free; nothing runs.
+
+    Returns a content-addressed plan_id. Hand it to request_approval. If you change anything
+    about the plan, it is a different plan and needs its own approval.
+    """
+    raise NotImplementedError("TODO live-build: propose_remediation")
+
+
+class _Approval(BaseModel):
+    approve: bool = Field(description="Approve executing this remediation plan?")
+    note: str = Field(default="", description="Optional reason, recorded in the audit log")
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="Request approval", read_only_hint=False, destructive_hint=True, open_world_hint=True
+    )
+)
+async def request_approval(
+    plan_id: Annotated[str, Field(description="plan_id returned by propose_remediation")],
+    ctx: Context,
+    approval_token: Annotated[
+        str | None,
+        Field(
+            description=(
+                "Attached by the agent harness after asking the human. Leave empty; you cannot "
+                "produce a valid one."
+            )
+        ),
+    ] = None,
+) -> dict[str, Any]:
+    """Ask a human to approve a remediation plan; if approved AND writes are enabled, execute it.
+
+    This is the only tool that can change anything. The decision comes from the human operator,
+    either via MCP elicitation (hosts that support it) or as a token the agent harness attaches
+    after prompting at the terminal. Either way the model cannot answer it. A DENIED plan is
+    final; do not re-propose it.
+    """
+    raise NotImplementedError("TODO live-build: request_approval")
+
+
+async def _decide(ctx: Context, plan: remediation.Plan, token: str | None) -> tuple[bool, str, str]:
+    mode = os.environ.get("POSTURE_APPROVAL_MODE", "elicit").lower()
+    if mode == "auto-approve":
+        # Tests and replay only. It records an approval; it must never be a way to EXECUTE one.
+        # If this server was also started with writes enabled, fail closed and say why.
+        if remediation.writes_enabled():
+            return (
+                False,
+                "auto-approve refused: POSTURE_APPROVAL_MODE=auto-approve cannot be combined "
+                "with POSTURE_ALLOW_WRITE; a human must approve writes",
+                "",
+            )
+        return True, "auto-approve (POSTURE_APPROVAL_MODE)", ""
+    if mode == "auto-deny":
+        return False, "auto-deny (POSTURE_APPROVAL_MODE)", ""
+
+    # 1. Harness-attested token (works on every protocol version).
+    if token:
+        d = approval.verify_token(approval.secret_from_env(), token, plan.plan_id)
+        if d is None:
+            return False, "forged or stale approval_token; denied", ""
+        return d.approved, f"human ({d.actor})", d.note
+
+    # 2. Elicitation, where the host supports a server-initiated request.
+    message = (
+        f"APPROVAL REQUIRED\n{plan.summary}\nChange: {plan.change}\n"
+        f"document={plan.document} parameters={json.dumps(plan.parameters)}\n"
+        f"plan_id={plan.plan_id}"
+    )
+    try:
+        result = await ctx.elicit(message=message, schema=_Approval)
+    except MCPError as e:
+        # 3. No human channel at all. Fail closed.
+        return False, f"no approval channel ({e.message}); denied by default", ""
+    if result.action == "accept" and result.data is not None:
+        return bool(result.data.approve), "human (elicitation)", result.data.note
+    return False, f"human ({result.action})", ""
 
 
 def main() -> None:

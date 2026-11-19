@@ -1,8 +1,12 @@
-"""Strands hooks — the agent-side guardrails. Two concerns for now: the allow-list, and the
-replay cache (stage plumbing). The write gate and the approval gate arrive in Build 3.
+"""Strands hooks — the agent-side guardrails. Three concerns, three small classes.
 
 ToolAllowList   The model only gets to call tools we name. Not a prompt instruction; a hook that
                 cancels the call before it reaches the server. (Strands: BeforeToolCallEvent.)
+
+WriteGate       Inspects what the model is about to ask the *AWS* server to do. In read-only mode
+                anything that is not a Describe/Get/List/Select/BatchGet call is cancelled with a
+                message the model can read and explain. Defense in depth: the posture server
+                has its own gate, and IAM on the role is the real boundary underneath both.
 
 ReplayCache     Records every tool result to replay/<session>.jsonl; with --replay, serves the
                 recorded result instead of calling the tool. Insurance against model
@@ -14,13 +18,16 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
+import re
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
 from typing import Any
 
 from strands.hooks import AfterToolCallEvent, BeforeToolCallEvent, HookProvider, HookRegistry
 from strands.types.tools import AgentTool, ToolResult, ToolSpec, ToolUse
+
+from posture_mcp import approval
 
 # --------------------------------------------------------------------------- allow-list
 
@@ -52,6 +59,150 @@ class ToolAllowList(HookProvider):
                 f"Tool '{name}' is not on this agent's allow-list. "
                 "Explain to the user what you wanted to do instead of retrying."
             )
+
+
+# --------------------------------------------------------------------------- write gate
+
+# What the model hands the AWS MCP Server: `aws___run_script` takes Python using boto3, which
+# is inspected as text.
+_READ_ONLY_BOTO = re.compile(
+    r"\.(describe|get|list|select|batch_get|lookup|search|query|scan|head|check|estimate|"
+    r"generate|test|validate|preview|simulate|detect|retrieve|summarize)_?\w*\s*\(",
+    re.IGNORECASE,
+)
+_ANY_BOTO_CALL = re.compile(r"[\w\)\]]\.([a-z_][a-z0-9_]*)\s*\(")
+
+
+class WriteGate(HookProvider):
+    """Cancel AWS tool calls that look like writes unless writes were enabled by the operator."""
+
+    def __init__(self, allow_write: bool, aws_tool_prefix: str = "aws_"):
+        self.allow_write = allow_write
+        self.prefix = aws_tool_prefix
+        self.blocked: list[dict[str, Any]] = []
+
+    def register_hooks(self, registry: HookRegistry, **kwargs: Any) -> None:
+        registry.add_callback(BeforeToolCallEvent, self._before)
+
+    def _before(self, event: BeforeToolCallEvent) -> None:
+        raise NotImplementedError("TODO live-build: WriteGate._before")
+
+
+_HELPERS = {
+    "client",
+    "resource",
+    "Session",
+    "session",
+    "get_paginator",
+    "can_paginate",
+    "paginate",
+    "build_full_result",
+    "search",
+    "get_waiter",
+    "wait",
+    "dumps",
+    "loads",
+    "append",
+    "extend",
+    "items",
+    "keys",
+    "values",
+    "get",
+    "join",
+    "split",
+    "strip",
+    "format",
+    "print",
+    "sort",
+    "update",
+    "isoformat",
+    "strftime",
+    "now",
+    "utcnow",
+    "replace",
+    "lower",
+    "upper",
+    "startswith",
+    "endswith",
+    "add",
+    "pop",
+    "copy",
+    "setdefault",
+}
+_API_METHOD = re.compile(r"^[a-z]+(_[a-z0-9]+)+$")  # snake_case with >=2 words, like boto3 APIs
+
+
+def classify(tool_name: str, tool_input: dict[str, Any]) -> str | None:
+    """Return a reason string if the call looks like a write, else None (allowed)."""
+    text = json.dumps(tool_input)
+    if tool_name.endswith("run_script"):
+        code = tool_input.get("code") or tool_input.get("script") or text
+        for m in _ANY_BOTO_CALL.finditer(code):
+            method = m.group(1)
+            if method in _HELPERS or not _API_METHOD.match(method):
+                continue
+            if not _READ_ONLY_BOTO.match("." + method + "("):
+                return f"boto3 method '{method}' is not a read operation"
+        return None
+    return None  # documentation / list_regions tools: harmless
+
+
+# --------------------------------------------------------------------------- approval gate
+
+
+class ApprovalGate(HookProvider):
+    """Human-in-the-loop as a hook: intercept `posture_request_approval`, ask the human,
+    attach proof.
+
+    The model calls the tool with just `plan_id`. Before the call leaves the process this hook
+    asks the human at the terminal and adds `approval_token` = HMAC(secret, plan_id, decision).
+    The posture server verifies it with the same secret (handed to it at spawn). If the model
+    tries to supply its own token, it is overwritten here — and would fail verification anyway.
+
+    What the human sees: the plan exactly as the posture SERVER returned it from
+    `propose_remediation` (captured here from the tool result, keyed by plan_id) — never the
+    model's paraphrase. A plan_id the harness never saw proposed is shown as unknown.
+    """
+
+    def __init__(
+        self,
+        secret: str,
+        ask: Callable[[str, dict[str, Any] | None], tuple[bool, str]],
+        actor: str = "operator",
+    ):
+        self.secret = secret
+        self.ask = ask  # (plan_id, plan or None) -> (approved, note)
+        self.actor = actor
+        self.decisions: list[dict[str, Any]] = []
+        self.plans: dict[str, dict[str, Any]] = {}  # plan_id -> plan, from the server's result
+
+    def register_hooks(self, registry: HookRegistry, **kwargs: Any) -> None:
+        registry.add_callback(BeforeToolCallEvent, self._before)
+        registry.add_callback(AfterToolCallEvent, self._after)
+
+    def _after(self, event: AfterToolCallEvent) -> None:
+        """Remember each plan the posture server proposed, so the approval prompt can show it."""
+        if not event.tool_use["name"].endswith("propose_remediation") or event.result is None:
+            return
+        plan = _result_json(event.result)
+        if isinstance(plan, dict) and plan.get("plan_id"):
+            self.plans[str(plan["plan_id"])] = plan
+
+    def _before(self, event: BeforeToolCallEvent) -> None:
+        raise NotImplementedError("TODO live-build: ApprovalGate._before")
+
+
+def _result_json(result: ToolResult) -> Any:
+    """First JSON payload in a tool result (MCP tools return their dict as JSON text)."""
+    for item in result.get("content") or []:
+        if "json" in item:
+            return item["json"]
+        if "text" in item:
+            try:
+                return json.loads(item["text"])
+            except (TypeError, ValueError):
+                continue
+    return None
 
 
 # --------------------------------------------------------------------------- replay cache
