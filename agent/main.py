@@ -25,7 +25,7 @@ from strands import Agent
 from strands.models import BedrockModel
 
 from agent.hooks import ReplayCache, ToolAllowList
-from agent.mcp_clients import aws_mcp_client
+from agent.mcp_clients import aws_mcp_client, posture_mcp_client
 from posture_mcp import policy
 
 console = Console()
@@ -79,6 +79,7 @@ def make_agent(cfg: RunConfig, callback_handler=None) -> tuple[Agent, list, dict
     model = BedrockModel(boto_session=session, model_id=cfg.model_id, temperature=0.0)
 
     aws = aws_mcp_client(cfg.region, profile=cfg.profile)
+    gov = posture_mcp_client(policy_pack=cfg.policy_pack, region=cfg.region, profile=cfg.profile)
 
     allow = ToolAllowList()
     hooks: list = [allow]
@@ -94,14 +95,14 @@ def make_agent(cfg: RunConfig, callback_handler=None) -> tuple[Agent, list, dict
 
     agent = Agent(
         model=model,
-        tools=[aws],
+        tools=[aws, gov],
         system_prompt=build_system_prompt(cfg.region, cfg.aggregator, cfg.policy_pack),
         hooks=hooks,
         callback_handler=callback_handler,
     )
     return (
         agent,
-        [aws],
+        [aws, gov],
         {"allow": allow, "replay": replay},
     )
 
